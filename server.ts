@@ -8409,24 +8409,24 @@ async function startServer() {
 
   const HOMEPAGE_DEMO_LINES: Record<string, { text: string; model: string; speaker: 'agent' | 'caller' }> = {
     'voice-0': {
-      speaker: 'agent',
-      model: 'aura-2-thalia-en',
-      text: 'Hi, thanks for calling Bright Dental. How can I help you today?',
+      speaker: 'caller',
+      model: 'aura-2-apollo-en',
+      text: 'Hi, do you ship to Kenya?',
     },
     'voice-1': {
-      speaker: 'caller',
-      model: 'aura-2-apollo-en',
-      text: 'Hi, I need to reschedule my cleaning from Thursday to Friday afternoon.',
-    },
-    'voice-2': {
       speaker: 'agent',
       model: 'aura-2-thalia-en',
-      text: 'Of course. I have 2:30 PM or 4:00 PM open on Friday — which works better for you?',
+      text: 'Yes, we do. Which city should I check for you?',
     },
-    'voice-3': {
+    'voice-2': {
       speaker: 'caller',
       model: 'aura-2-apollo-en',
-      text: '2:30 works great, thank you.',
+      text: 'Nairobi. Can someone confirm the price?',
+    },
+    'voice-3': {
+      speaker: 'agent',
+      model: 'aura-2-thalia-en',
+      text: "Of course. I'll pass you to a teammate now.",
     },
     'calls-0': {
       speaker: 'agent',
