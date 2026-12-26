@@ -372,6 +372,62 @@ export async function resolveWebhookWorkspaceRoute(
   };
 }
 
+/**
+ * Resolves the workspace owning a WhatsApp Business display phone number when an inbound
+ * WhatsApp voice call arrives via SignalWire (`to: whatsapp:+...`).
+ */
+export async function resolveWorkspaceByWhatsAppDisplayPhone(
+  displayPhone?: string,
+): Promise<{ workspaceId?: string; ownerUserId?: string }> {
+  if (!isSupabaseServerConfigured()) return {};
+  const digits = String(displayPhone || '').replace(/\D/g, '');
+  try {
+    const db = getSupabaseServiceClient() || getSupabaseAdmin();
+    const { data: rows } = await db
+      .from('user_agent_settings')
+      .select('workspace_id, user_id, agent_safety, updated_at')
+      .order('updated_at', { ascending: false })
+      .limit(200);
+    if (!Array.isArray(rows) || rows.length === 0) return {};
+
+    if (digits.length >= 7) {
+      for (const rawRow of rows) {
+        const row = rawRow as Record<string, unknown>;
+        const rec = extractEncryptedRecord(row.agent_safety);
+        if (rec) {
+          const recDigits = rec.displayPhone.replace(/\D/g, '');
+          if (
+            recDigits &&
+            (recDigits === digits || recDigits.endsWith(digits) || digits.endsWith(recDigits))
+          ) {
+            return {
+              workspaceId: String(row.workspace_id || ''),
+              ownerUserId: String(row.user_id || ''),
+            };
+          }
+        }
+      }
+    }
+
+    // Fallback to the active workspace listening for inbound WhatsApp calls
+    const listening = rows.find((r) =>
+      Boolean(
+        ((r as Record<string, unknown>).agent_safety as Record<string, unknown> | null)
+          ?.whatsappInboundCallsEnabled,
+      ),
+    ) as Record<string, unknown> | undefined;
+    if (listening?.workspace_id && listening?.user_id) {
+      return {
+        workspaceId: String(listening.workspace_id),
+        ownerUserId: String(listening.user_id),
+      };
+    }
+  } catch {
+    // ignore transient lookup failures
+  }
+  return {};
+}
+
 export async function validateMetaPhoneNumberCredentials(params: {
   phoneNumberId: string;
   accessToken: string;

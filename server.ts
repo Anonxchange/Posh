@@ -34,6 +34,7 @@ import {
   isValidMetaNumericId,
   maskTokenHint,
   resolveWebhookWorkspaceRoute,
+  resolveWorkspaceByWhatsAppDisplayPhone,
   saveWorkspaceWhatsAppConnection,
   validateMetaPhoneNumberCredentials,
   type ResolvedWhatsAppConfig,
@@ -190,6 +191,7 @@ interface IncomingCallEvent {
   fromPhone: string;
   toPhone: string;
   provider: 'telnyx' | 'twilio' | 'signalwire' | 'local-preview';
+  channel?: 'pstn' | 'whatsapp';
   receivedAt: string;
 }
 
@@ -213,6 +215,7 @@ interface PendingClipRef {
 interface LiveCallRecord {
   status: 'ringing' | 'active' | 'completed' | 'failed';
   provider: 'telnyx' | 'twilio' | 'signalwire' | 'local-preview';
+  channel?: 'pstn' | 'whatsapp';
   direction: 'inbound' | 'outbound';
   fromPhone: string;
   toPhone: string;
@@ -9819,6 +9822,7 @@ async function startServer() {
         connectedAt: wa.connectedAt || '',
         verifyTokenConfigured: Boolean(wa.verifyToken),
         webhookUrl: `${baseUrl}/api/webhooks/whatsapp`,
+        signalwireVoiceWebhookUrl: `${baseUrl}/api/webhooks/signalwire/call`,
         voiceNotesSupported: true,
         callingSupported: true,
         webhookFields: ['messages', 'calls'],
@@ -13701,6 +13705,7 @@ async function startServer() {
               fromPhone: rec.fromPhone || 'Unknown caller',
               toPhone: rec.toPhone || '',
               provider: rec.provider,
+              channel: rec.channel,
               receivedAt: new Date(rec.updatedAt).toISOString(),
             });
           }
@@ -16568,20 +16573,48 @@ async function startServer() {
       res.status(401).send(sigCheck.reason || 'Unauthorized');
       return;
     }
+    const bodyObj = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const swmlCall =
+      bodyObj.call && typeof bodyObj.call === 'object'
+        ? (bodyObj.call as Record<string, unknown>)
+        : null;
     const params = {
       ...(req.query as Record<string, string>),
-      ...(req.body as Record<string, string>),
+      ...(bodyObj as Record<string, string>),
     };
-    const CallSid = String(params.CallSid || params.call_sid || params.call_id || '');
-    const From = toE164Phone(params.From || params.from || '') || params.From || params.from || '';
-    const To = toE164Phone(params.To || params.to || '') || params.To || params.to || '';
+    const CallSid = String(
+      params.CallSid || params.call_sid || params.call_id || swmlCall?.call_id || '',
+    ).trim();
+    const rawFrom = String(params.From || params.from || swmlCall?.from || '').trim();
+    const rawTo = String(params.To || params.to || swmlCall?.to || '').trim();
+    const rawChannel = String(params.Channel || params.channel || swmlCall?.type || '')
+      .trim()
+      .toLowerCase();
+    const isWhatsAppCall =
+      /^whatsapp:/i.test(rawTo) || /^whatsapp:/i.test(rawFrom) || rawChannel === 'whatsapp';
+    const strippedFrom = rawFrom.replace(/^whatsapp:/i, '').trim();
+    const strippedTo = rawTo.replace(/^whatsapp:/i, '').trim();
+    const From = toE164Phone(strippedFrom) || strippedFrom;
+    const To = toE164Phone(strippedTo) || strippedTo;
+    const callChannel: 'pstn' | 'whatsapp' = isWhatsAppCall ? 'whatsapp' : 'pstn';
+
     if (CallSid) {
       pruneLiveCalls();
       const existing = liveCallStore.get(CallSid);
-      const owner = await findNumberOwnerByPhone(To || existing?.toPhone || '');
+      let owner = await findNumberOwnerByPhone(To || existing?.toPhone || '');
+      if ((!owner.workspaceId || !owner.ownerUserId) && isWhatsAppCall) {
+        const waOwner = await resolveWorkspaceByWhatsAppDisplayPhone(To || existing?.toPhone || '');
+        if (waOwner.workspaceId && waOwner.ownerUserId) {
+          owner = waOwner;
+        }
+      }
       const resolvedWorkspaceId = owner.workspaceId || existing?.workspaceId;
       const resolvedOwnerUserId = owner.ownerUserId || existing?.ownerUserId;
-      if (!resolvedWorkspaceId || !resolvedOwnerUserId) {
+      if (isWhatsAppCall) {
+        console.info(
+          `[SignalWire WhatsApp Voice] Inbound call ${CallSid} from ${From} to ${To} -> workspace=${resolvedWorkspaceId || 'unmatched'}`,
+        );
+      } else if (!resolvedWorkspaceId || !resolvedOwnerUserId) {
         console.warn(
           `[SignalWire Call Webhook] Inbound call ${CallSid} to ${To} from ${From} did not match any owned phone number${getSupabaseServiceClient() ? '.' : ' (SUPABASE_SERVICE_ROLE_KEY is missing, so RLS may hide phone_numbers; client pending poll will claim it for the verified owner).'}`,
         );
@@ -16590,6 +16623,7 @@ async function startServer() {
         liveCallStore.set(CallSid, {
           status: 'ringing',
           provider: 'signalwire',
+          channel: callChannel,
           direction: 'inbound',
           fromPhone: From || 'Unknown caller',
           toPhone: To || '',
@@ -16602,6 +16636,7 @@ async function startServer() {
         });
       } else {
         existing.provider = 'signalwire';
+        existing.channel = callChannel;
         existing.direction = 'inbound';
         if (From && !existing.fromPhone) existing.fromPhone = From;
         if (To && !existing.toPhone) existing.toPhone = To;
@@ -16618,6 +16653,7 @@ async function startServer() {
             fromPhone: From || current.fromPhone || 'Unknown caller',
             toPhone: To || current.toPhone || '',
             provider: 'signalwire',
+            channel: callChannel,
             receivedAt: new Date().toISOString(),
           },
           resolvedWorkspaceId,

@@ -67,6 +67,7 @@ interface WhatsAppStatus {
   connectedAt?: string;
   verifyTokenConfigured: boolean;
   webhookUrl: string;
+  signalwireVoiceWebhookUrl?: string;
   voiceNotesSupported?: boolean;
   callingSupported?: boolean;
   webhookFields?: string[];
@@ -215,6 +216,7 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
   const [showNewModal, setShowNewModal] = useState(false);
   const [showSetupModal, setShowSetupModal] = useState(false);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const [copiedSwWebhook, setCopiedSwWebhook] = useState(false);
   const [newPhone, setNewPhone] = useState('');
   const [newName, setNewName] = useState('');
   const [pendingCalls, setPendingCalls] = useState<WhatsAppIncomingCall[]>([]);
@@ -2085,10 +2087,49 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
             </div>
           )}
 
+          {/* SignalWire Native Inbound WhatsApp Voice Calls Card */}
+          <div className="rounded-xl border border-violet-500/30 bg-violet-500/10 p-3.5 space-y-2">
+            <div className="font-semibold text-violet-200 text-xs">
+              Inbound WhatsApp Voice Calls via SignalWire (AI Agent &amp; Cloned Voice)
+            </div>
+            <p className="text-[11px] text-[var(--rt-text-2)] leading-relaxed">
+              Attach this Compatibility XML URL to your WhatsApp number inside{' '}
+              <strong>SignalWire → Integrations → WhatsApp → WhatsApp Numbers → Enable Voice</strong>. Customer WhatsApp calls will ring directly inside Relaytone with your AI Agent or Cloned Voice ready.
+            </p>
+            <div className="flex items-center gap-2">
+              <code className="flex-1 text-[11px] bg-[var(--rt-bg-0)] px-2.5 py-1.5 rounded-lg border border-violet-500/30 truncate">
+                {status?.signalwireVoiceWebhookUrl || `${window.location.origin}/api/webhooks/signalwire/call`}
+              </code>
+              <button
+                type="button"
+                onClick={async () => {
+                  const url =
+                    status?.signalwireVoiceWebhookUrl ||
+                    `${window.location.origin}/api/webhooks/signalwire/call`;
+                  try {
+                    await navigator.clipboard.writeText(url);
+                    setCopiedSwWebhook(true);
+                    window.setTimeout(() => setCopiedSwWebhook(false), 2000);
+                  } catch {
+                    // ignore
+                  }
+                }}
+                className="rt-btn-ghost !h-8 !px-2.5 text-[11px] inline-flex items-center gap-1"
+              >
+                {copiedSwWebhook ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+                {copiedSwWebhook ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+          </div>
+
           {/* Shared Multi-Workspace Webhook URL & Calling Checklist */}
           <div className="rounded-xl border border-[var(--rt-border)] bg-[var(--rt-surface-2)]/50 p-3 space-y-2">
             <div className="text-[11px] font-semibold text-[var(--rt-text-1)]">
-              Webhook Callback URL (auto-routes each workspace by Phone Number ID)
+              Meta Cloud API Webhook URL (auto-routes each workspace by Phone Number ID)
             </div>
             <div className="flex items-center gap-2">
               <code className="flex-1 text-[11px] bg-[var(--rt-bg-0)] px-2.5 py-1.5 rounded-lg border border-[var(--rt-border)] truncate">

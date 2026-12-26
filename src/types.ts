@@ -361,6 +361,7 @@ export interface IncomingCallEvent {
   toPhone: string;
   contactName?: string;
   provider: 'telnyx' | 'twilio' | 'signalwire' | 'local-preview';
+  channel?: 'pstn' | 'whatsapp';
   receivedAt: string;
 }
 

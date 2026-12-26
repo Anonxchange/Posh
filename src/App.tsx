@@ -3784,7 +3784,9 @@ export default function App() {
                 </div>
                 <div>
                   <span className="text-xs font-bold uppercase tracking-wider text-emerald-700">
-                    Incoming Call · Ringing
+                    {incomingCall.channel === 'whatsapp'
+                      ? 'Incoming WhatsApp Call · Ringing'
+                      : 'Incoming Call · Ringing'}
                   </span>
                   <h3 className="font-display text-lg font-extrabold text-[#140f45] mt-0.5">
                     {incomingCall.contactName || incomingCall.fromPhone}
@@ -3794,13 +3796,26 @@ export default function App() {
                   </p>
                 </div>
               </div>
-              <span className="text-xs font-semibold text-[#4e5478] bg-[#f5f6fb] border border-[#140f45]/10 px-2.5 py-1 rounded-lg">
-                {formatCallServerLabel(incomingCall.provider)}
+              <span
+                className={`text-xs font-semibold px-2.5 py-1 rounded-lg border ${
+                  incomingCall.channel === 'whatsapp'
+                    ? 'text-emerald-800 bg-emerald-50 border-emerald-200'
+                    : 'text-[#4e5478] bg-[#f5f6fb] border-[#140f45]/10'
+                }`}
+              >
+                {incomingCall.channel === 'whatsapp'
+                  ? 'WhatsApp Voice'
+                  : formatCallServerLabel(incomingCall.provider)}
               </span>
             </div>
 
             <div className="text-xs text-[#4e5478] bg-[#f7f8fc] border border-[#140f45]/10 rounded-xl px-3.5 py-2.5">
-              Calling line: <span className="font-mono font-semibold text-[#140f45]">{incomingCall.toPhone || activeLineDisplay}</span> · Answer to talk in <strong className="text-[#140f45]">{workspace?.voiceName || 'My Voice'}</strong>.
+              {incomingCall.channel === 'whatsapp' ? 'WhatsApp line: ' : 'Calling line: '}
+              <span className="font-mono font-semibold text-[#140f45]">
+                {incomingCall.toPhone || activeLineDisplay}
+              </span>{' '}
+              · Answer to talk in{' '}
+              <strong className="text-[#140f45]">{workspace?.voiceName || 'My Voice'}</strong>.
             </div>
 
             {incomingError && (
