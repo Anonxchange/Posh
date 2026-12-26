@@ -499,6 +499,18 @@ export interface AgentSafetySettings {
   recordAgentCalls?: boolean;
   whatsappAutoReplyEnabled?: boolean;
   whatsappAssignedAgentId?: string;
+  whatsappVoiceNoteAutoReply?: boolean;
+  whatsappAutoTranslateEnabled?: boolean;
+  whatsappInboundCallsEnabled?: boolean;
+}
+
+export interface WhatsAppIncomingCall {
+  callId: string;
+  fromPhone: string;
+  contactName: string;
+  status: 'ringing' | 'accepted' | 'rejected' | 'ended';
+  hasSdpOffer: boolean;
+  receivedAt: string;
 }
 
 export interface OutboundCampaignDraft {

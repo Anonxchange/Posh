@@ -23,6 +23,22 @@ import {
   TwilioStreamPacer,
   wavOrPcmToMulaw8k,
 } from './serverAudio.ts';
+import { convertAudioToOggOpus, extensionFromAudioMime } from './serverWhatsAppAudio.ts';
+import {
+  deleteWorkspaceWhatsAppConnection,
+  encryptWaAccessToken,
+  exchangeMetaEmbeddedSignupCode,
+  getMetaEmbeddedSignupConfig,
+  getPlatformDefaultWhatsAppConfig,
+  getWorkspaceWhatsAppConfig,
+  isValidMetaNumericId,
+  maskTokenHint,
+  resolveWebhookWorkspaceRoute,
+  saveWorkspaceWhatsAppConnection,
+  validateMetaPhoneNumberCredentials,
+  type ResolvedWhatsAppConfig,
+} from './serverWhatsAppAccounts.ts';
+import { encodeWhatsAppRichBody } from './src/utils/whatsappVoiceNote.ts';
 import {
   checkSupabaseMigrations,
   getSupabaseAdmin,
@@ -9403,37 +9419,579 @@ async function startServer() {
   );
 
   // =========================================================================
-  // REAL WHATSAPP BUSINESS CLOUD API CHANNEL & WEBHOOKS
+  // REAL WHATSAPP BUSINESS CLOUD API CHANNEL, VOICE NOTES & INBOUND CALLS
   // =========================================================================
-  function getWhatsAppCloudConfig() {
-    const accessToken = (process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
-    const phoneNumberId = (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
-    const verifyToken = (process.env.WHATSAPP_VERIFY_TOKEN || '').trim();
-    const appSecret = (process.env.WHATSAPP_APP_SECRET || '').trim();
-    const displayPhone = (process.env.WHATSAPP_DISPLAY_PHONE || '').trim();
+  interface StoredWhatsAppClip {
+    clipId: string;
+    workspaceId: string;
+    ownerUserId: string;
+    buffer: Buffer;
+    mimeType: string;
+    durationSec: number;
+    voiceLabel: string;
+    voiceSource: 'cloned' | 'agent' | 'customer';
+    originalText: string;
+    translatedText: string;
+    detectedLanguage: string;
+    targetLanguage: string;
+    createdAt: number;
+  }
+
+  interface StoredWhatsAppIncomingCall {
+    callId: string;
+    workspaceId: string;
+    ownerUserId: string;
+    fromPhone: string;
+    contactName: string;
+    status: 'ringing' | 'accepted' | 'rejected' | 'ended';
+    sdpOffer?: string;
+    receivedAt: string;
+    updatedAt: number;
+  }
+
+  const waVoiceClipStore = new Map<string, StoredWhatsAppClip>();
+  const waIncomingCallStore = new Map<string, StoredWhatsAppIncomingCall>();
+
+  function pruneWhatsAppStores() {
+    const now = Date.now();
+    for (const [id, clip] of waVoiceClipStore.entries()) {
+      if (now - clip.createdAt > 4 * 60 * 60 * 1000) {
+        waVoiceClipStore.delete(id);
+      }
+    }
+    if (waVoiceClipStore.size > 250) {
+      const sorted = Array.from(waVoiceClipStore.entries()).sort((a, b) => a[1].createdAt - b[1].createdAt);
+      for (const [id] of sorted.slice(0, waVoiceClipStore.size - 200)) {
+        waVoiceClipStore.delete(id);
+      }
+    }
+    for (const [id, call] of waIncomingCallStore.entries()) {
+      if (now - call.updatedAt > 10 * 60 * 1000) {
+        waIncomingCallStore.delete(id);
+      }
+    }
+  }
+
+  function isAllowedMetaMediaUrl(rawUrl: string): boolean {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'https:') return false;
+      const host = parsed.hostname.toLowerCase();
+      if (net.isIP(host)) return false;
+      return (
+        host === 'lookaside.fbsbx.com' ||
+        host.endsWith('.fbsbx.com') ||
+        host.endsWith('.fbcdn.net') ||
+        host.endsWith('.facebook.com') ||
+        host.endsWith('.whatsapp.net') ||
+        host.endsWith('.whatsapp.com')
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function canManageWorkspaceWhatsApp(req: AuthedWorkspaceRequest): boolean {
+    const role = req.workspaceMember?.role;
+    if (role === 'owner' || role === 'admin') return true;
+    return Boolean(req.workspace?.owner_id && req.workspace.owner_id === req.user?.uid);
+  }
+
+  async function detectAndTranslateWhatsAppText(params: {
+    text: string;
+    targetLanguage?: string;
+  }): Promise<{ detectedLanguage: string; translatedText: string; englishText: string }> {
+    const cleanText = String(params.text || '').trim().slice(0, 1200);
+    const requestedTarget = String(params.targetLanguage || '').trim();
+    if (!cleanText) {
+      return { detectedLanguage: 'English', translatedText: '', englishText: '' };
+    }
+    if (!process.env.GEMINI_API_KEY) {
+      return { detectedLanguage: 'English', translatedText: cleanText, englishText: cleanText };
+    }
+    const skipTranslation =
+      !requestedTarget ||
+      requestedTarget.toLowerCase() === 'original' ||
+      requestedTarget.toLowerCase() === 'keep';
+
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        store: false,
+        system_instruction:
+          'You are a natural, conversational multilingual translator for spoken WhatsApp voice notes and business messages. Detect the language of the input text, provide a concise natural English meaning, and translate into the requested target language (keeping natural spoken cadence, warmth, names, numbers, and prices intact). If no target translation is requested or the text is already in the target language, return the natural input text as translatedText.',
+        input: JSON.stringify({
+          text: cleanText,
+          targetLanguage: skipTranslation ? 'SAME_AS_INPUT' : requestedTarget,
+        }),
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              detectedLanguage: { type: 'string' },
+              translatedText: { type: 'string' },
+              englishText: { type: 'string' },
+            },
+            required: ['detectedLanguage', 'translatedText', 'englishText'],
+          },
+        },
+      });
+      const rawJson = typeof interaction.output_text === 'string' ? interaction.output_text.trim() : '';
+      if (rawJson) {
+        const parsed = JSON.parse(rawJson) as {
+          detectedLanguage?: string;
+          translatedText?: string;
+          englishText?: string;
+        };
+        const detected = String(parsed.detectedLanguage || 'English').trim().slice(0, 40) || 'English';
+        const translated =
+          skipTranslation
+            ? cleanText
+            : String(parsed.translatedText || cleanText).trim().slice(0, 1200) || cleanText;
+        const english = String(parsed.englishText || cleanText).trim().slice(0, 1200) || cleanText;
+        return { detectedLanguage: detected, translatedText: translated, englishText: english };
+      }
+    } catch {
+      // Fall back cleanly if Gemini is temporarily unavailable
+    }
+    return { detectedLanguage: 'English', translatedText: cleanText, englishText: cleanText };
+  }
+
+  async function uploadWhatsAppOggMedia(
+    wa: ResolvedWhatsAppConfig,
+    oggBuffer: Buffer,
+  ): Promise<string> {
+    const form = new FormData();
+    form.append('messaging_product', 'whatsapp');
+    form.append('type', 'audio/ogg');
+    const blob = new Blob([new Uint8Array(oggBuffer)], { type: 'audio/ogg' });
+    form.append('file', blob, 'voice-note.ogg');
+    const resp = await fetch(
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(wa.phoneNumberId)}/media`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${wa.accessToken}`,
+        },
+        body: form,
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      throw new Error(`WhatsApp media upload error (${resp.status}): ${errText.slice(0, 220)}`);
+    }
+    const json = (await resp.json()) as { id?: string };
+    if (!json.id) {
+      throw new Error('WhatsApp media upload did not return a media ID.');
+    }
+    return String(json.id);
+  }
+
+  async function sendWhatsAppAudioMessage(
+    wa: ResolvedWhatsAppConfig,
+    waDigits: string,
+    mediaId: string,
+  ): Promise<string> {
+    const resp = await fetch(
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(wa.phoneNumberId)}/messages`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${wa.accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to: waDigits,
+          type: 'audio',
+          audio: { id: mediaId, voice: true },
+        }),
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      throw new Error(`WhatsApp voice note send error (${resp.status}): ${errText.slice(0, 220)}`);
+    }
+    const json = (await resp.json()) as { messages?: Array<{ id?: string }> };
+    return json.messages?.[0]?.id || `wa-vn-${Date.now()}`;
+  }
+
+  async function downloadWhatsAppInboundMedia(
+    wa: ResolvedWhatsAppConfig,
+    mediaId: string,
+  ): Promise<{ buffer: Buffer; mimeType: string } | null> {
+    if (!wa.configured || !mediaId) return null;
+    const metaResp = await fetch(
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(mediaId)}`,
+      {
+        headers: { Authorization: `Bearer ${wa.accessToken}` },
+        signal: AbortSignal.timeout(8000),
+      },
+    );
+    if (!metaResp.ok) return null;
+    const metaJson = (await metaResp.json()) as { url?: string; mime_type?: string };
+    if (!metaJson.url || !isAllowedMetaMediaUrl(metaJson.url)) {
+      return null;
+    }
+    const mediaResp = await fetch(metaJson.url, {
+      headers: { Authorization: `Bearer ${wa.accessToken}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!mediaResp.ok) return null;
+    const arrBuf = await mediaResp.arrayBuffer();
+    if (arrBuf.byteLength === 0 || arrBuf.byteLength > 10 * 1024 * 1024) {
+      return null;
+    }
     return {
-      accessToken,
-      phoneNumberId,
-      verifyToken,
-      appSecret,
-      displayPhone,
-      configured: Boolean(accessToken && phoneNumberId),
+      buffer: Buffer.from(arrBuf),
+      mimeType: String(metaJson.mime_type || mediaResp.headers.get('content-type') || 'audio/ogg'),
     };
+  }
+
+  async function synthesizeWhatsAppVoiceNoteClip(params: {
+    workspaceId: string;
+    ownerUserId: string;
+    text?: string;
+    audioBase64?: string;
+    mimeType?: string;
+    voiceSource: 'cloned' | 'agent';
+    agentConfig?: unknown;
+    targetLanguage?: string;
+    customerLanguage?: string;
+    voiceProvider?: string;
+    voiceId?: string;
+    voiceName?: string;
+    stylePrompt?: string;
+    baseVoiceName?: string;
+  }): Promise<StoredWhatsAppClip> {
+    let originalText = typeof params.text === 'string' ? params.text.trim().slice(0, 1000) : '';
+    if (!originalText && typeof params.audioBase64 === 'string' && params.audioBase64.trim()) {
+      const cleanB64 = params.audioBase64.replace(/^data:[^;]+;base64,/, '').trim();
+      if (cleanB64.length > 11 * 1024 * 1024) {
+        throw new Error('Recorded voice note is too large (max 8 MB).');
+      }
+      const safeMime =
+        typeof params.mimeType === 'string' && params.mimeType.startsWith('audio/')
+          ? params.mimeType.split(';')[0].trim()
+          : 'audio/webm';
+      originalText = (await transcribeAudioWithFallback(safeMime, cleanB64)).trim().slice(0, 1000);
+      if (!originalText) {
+        throw new Error('Could not hear clear speech in your recording. Please try speaking closer to the mic.');
+      }
+    }
+    if (!originalText) {
+      throw new Error('Enter a message or record your voice to create a WhatsApp voice note.');
+    }
+
+    let effectiveTarget = String(params.targetLanguage || 'original').trim();
+    if (effectiveTarget.toLowerCase() === 'auto') {
+      effectiveTarget =
+        params.customerLanguage && params.customerLanguage.trim()
+          ? params.customerLanguage.trim()
+          : 'original';
+    }
+
+    const translated = await detectAndTranslateWhatsAppText({
+      text: originalText,
+      targetLanguage: effectiveTarget,
+    });
+    const spokenText = translated.translatedText || originalText;
+    const resolvedTargetLang =
+      effectiveTarget.toLowerCase() === 'original' ? translated.detectedLanguage : effectiveTarget;
+
+    // Resolve voice synthesis settings (Cloned Voice vs AI Agent Voice)
+    let voiceProvider = typeof params.voiceProvider === 'string' ? params.voiceProvider.trim() : '';
+    let voiceId = typeof params.voiceId === 'string' ? params.voiceId.trim() : '';
+    let stylePrompt = typeof params.stylePrompt === 'string' ? params.stylePrompt.trim() : '';
+    let baseVoiceName = typeof params.baseVoiceName === 'string' ? params.baseVoiceName.trim() : '';
+    let voiceLabel = typeof params.voiceName === 'string' ? params.voiceName.trim() : '';
+
+    if (params.voiceSource === 'agent') {
+      const runtimeAgent = sanitizeAgentRuntimeConfig(params.agentConfig);
+      if (runtimeAgent) {
+        voiceProvider =
+          runtimeAgent.voiceEngine === 'cloned-voice' && runtimeAgent.voiceProvider
+            ? runtimeAgent.voiceProvider
+            : getDeepgramApiKey()
+              ? 'deepgram-aura'
+              : 'gemini-tts';
+        voiceId =
+          runtimeAgent.voiceEngine === 'cloned-voice'
+            ? runtimeAgent.voiceId || voiceId
+            : runtimeAgent.auraVoiceModel || voiceId;
+        baseVoiceName = runtimeAgent.baseVoiceName || baseVoiceName || 'Thalia';
+        voiceLabel = voiceLabel || `${runtimeAgent.name} (AI Agent)`;
+      } else {
+        voiceProvider = getDeepgramApiKey() ? 'deepgram-aura' : 'gemini-tts';
+        baseVoiceName = baseVoiceName || 'Thalia';
+        voiceLabel = voiceLabel || 'AI Agent Voice';
+      }
+    } else {
+      // Cloned Voice: load workspace active voice if not passed explicitly
+      if (!voiceProvider && isSupabaseServerConfigured() && params.workspaceId) {
+        const db = getSupabaseServiceClient() || getSupabaseAdmin();
+        const { data: wsRow } = await db
+          .from('workspaces')
+          .select('voice_provider, voice_id, voice_name, voice_style_prompt, base_voice_name')
+          .eq('id', params.workspaceId)
+          .maybeSingle();
+        if (wsRow) {
+          voiceProvider = String(wsRow.voice_provider || '');
+          voiceId = String(wsRow.voice_id || '');
+          stylePrompt = String(wsRow.voice_style_prompt || '');
+          baseVoiceName = String(wsRow.base_voice_name || '');
+          voiceLabel = voiceLabel || String(wsRow.voice_name || 'My Cloned Voice');
+        }
+      }
+      if (!voiceProvider) {
+        voiceProvider = 'gemini-tts';
+      }
+      voiceLabel = voiceLabel || 'My Cloned Voice';
+    }
+
+    // For non-English languages, Deepgram Aura-2 English voices can struggle with non-Latin/African languages;
+    // keep cloned Fish/ElevenLabs voices untouched (they are natively multilingual!), and use gemini-tts for non-English agent voices.
+    const isNonEnglish =
+      resolvedTargetLang &&
+      resolvedTargetLang.toLowerCase() !== 'english' &&
+      resolvedTargetLang.toLowerCase() !== 'original';
+    if (params.voiceSource === 'agent' && isNonEnglish && voiceProvider === 'deepgram-aura') {
+      voiceProvider = 'gemini-tts';
+      stylePrompt = `Speak naturally and warmly in ${resolvedTargetLang}.`;
+    }
+
+    const rawClip = await synthesizeVoiceClip({
+      text: spokenText,
+      voiceProvider,
+      voiceId: voiceId || undefined,
+      stylePrompt: stylePrompt || undefined,
+      baseVoiceName: baseVoiceName || undefined,
+    });
+
+    const ogg = await convertAudioToOggOpus(rawClip.buffer, extensionFromAudioMime(rawClip.mimeType));
+    pruneWhatsAppStores();
+    const clipId = `wavn-${crypto.randomBytes(8).toString('hex')}`;
+    const stored: StoredWhatsAppClip = {
+      clipId,
+      workspaceId: params.workspaceId,
+      ownerUserId: params.ownerUserId,
+      buffer: ogg.buffer,
+      mimeType: ogg.mimeType,
+      durationSec: ogg.durationSec,
+      voiceLabel,
+      voiceSource: params.voiceSource,
+      originalText,
+      translatedText: spokenText,
+      detectedLanguage: translated.detectedLanguage,
+      targetLanguage: resolvedTargetLang,
+      createdAt: Date.now(),
+    };
+    waVoiceClipStore.set(clipId, stored);
+    return stored;
   }
 
   app.get(
     '/api/whatsapp/status',
     requireAuth,
     requireWorkspaceAccess({ requireApproved: false }),
-    (req: AuthedWorkspaceRequest, res) => {
-      const wa = getWhatsAppCloudConfig();
+    async (req: AuthedWorkspaceRequest, res) => {
+      pruneWhatsAppStores();
+      const wa = await getWorkspaceWhatsAppConfig(req.workspace?.id);
+      const embeddedSignup = getMetaEmbeddedSignupConfig();
       const baseUrl = getBaseUrl(req);
+      const pendingCallsCount = Array.from(waIncomingCallStore.values()).filter(
+        (c) => c.workspaceId === req.workspace?.id && c.status === 'ringing',
+      ).length;
       res.json({
         configured: wa.configured,
-        displayPhone: wa.displayPhone || (wa.phoneNumberId ? `Phone ID ${wa.phoneNumberId.slice(-6)}` : ''),
+        source: wa.source,
+        phoneNumberId: wa.phoneNumberId,
+        wabaId: wa.wabaId,
+        displayPhone:
+          wa.displayPhone || (wa.phoneNumberId ? `Phone ID ${wa.phoneNumberId.slice(-6)}` : ''),
+        verifiedName: wa.verifiedName,
+        tokenHint: wa.tokenHint,
+        connectedAt: wa.connectedAt || '',
         verifyTokenConfigured: Boolean(wa.verifyToken),
         webhookUrl: `${baseUrl}/api/webhooks/whatsapp`,
+        voiceNotesSupported: true,
+        callingSupported: true,
+        webhookFields: ['messages', 'calls'],
+        pendingCallsCount,
+        embeddedSignup,
+        canManageConnection: canManageWorkspaceWhatsApp(req),
       });
+    },
+  );
+
+  // Per-workspace WhatsApp connection: Primary 1-click Meta Embedded Signup
+  app.post(
+    '/api/whatsapp/embedded-signup/complete',
+    requireAuth,
+    requireWorkspaceAccess({ requireApproved: false }),
+    async (req: AuthedWorkspaceRequest, res) => {
+      try {
+        if (!req.workspace?.id || !req.user?.uid) {
+          res.status(401).json({ error: 'Workspace session required.' });
+          return;
+        }
+        if (!canManageWorkspaceWhatsApp(req)) {
+          res.status(403).json({ error: 'Only workspace owners or admins can connect a WhatsApp number.' });
+          return;
+        }
+        const body = (req.body || {}) as {
+          code?: string;
+          phoneNumberId?: string;
+          wabaId?: string;
+        };
+        const exchanged = await exchangeMetaEmbeddedSignupCode({
+          code: String(body.code || ''),
+          phoneNumberId: typeof body.phoneNumberId === 'string' ? body.phoneNumberId : undefined,
+          wabaId: typeof body.wabaId === 'string' ? body.wabaId : undefined,
+        });
+        const staffName =
+          req.workspaceMember?.display_name || req.user.displayName || req.user.email || 'Owner';
+        await saveWorkspaceWhatsAppConnection({
+          workspaceId: req.workspace.id,
+          ownerUserId: req.user.uid,
+          record: {
+            phoneNumberId: exchanged.phoneNumberId,
+            wabaId: exchanged.wabaId || undefined,
+            displayPhone: exchanged.displayPhone || `Phone ID ${exchanged.phoneNumberId.slice(-6)}`,
+            verifiedName: exchanged.verifiedName || undefined,
+            encryptedAccessToken: encryptWaAccessToken(exchanged.accessToken),
+            tokenHint: maskTokenHint(exchanged.accessToken),
+            connectionMode: 'embedded',
+            connectedAt: new Date().toISOString(),
+            connectedByUid: req.user.uid,
+            connectedByName: staffName,
+          },
+        });
+        res.json({
+          ok: true,
+          source: 'workspace_embedded',
+          phoneNumberId: exchanged.phoneNumberId,
+          wabaId: exchanged.wabaId,
+          displayPhone: exchanged.displayPhone,
+          verifiedName: exchanged.verifiedName,
+        });
+      } catch (err) {
+        const formatted = formatFriendlyError(err, 'Could not complete Meta WhatsApp signup.');
+        res.status(formatted.status).json({ error: formatted.message });
+      }
+    },
+  );
+
+  // Per-workspace WhatsApp connection: Manual BYO Cloud API fallback
+  app.post(
+    '/api/whatsapp/connection',
+    requireAuth,
+    requireWorkspaceAccess({ requireApproved: false }),
+    async (req: AuthedWorkspaceRequest, res) => {
+      try {
+        if (!req.workspace?.id || !req.user?.uid) {
+          res.status(401).json({ error: 'Workspace session required.' });
+          return;
+        }
+        if (!canManageWorkspaceWhatsApp(req)) {
+          res.status(403).json({ error: 'Only workspace owners or admins can connect a WhatsApp number.' });
+          return;
+        }
+        const body = (req.body || {}) as {
+          phoneNumberId?: string;
+          accessToken?: string;
+          wabaId?: string;
+          displayPhone?: string;
+        };
+        const phoneNumberId = String(body.phoneNumberId || '').trim();
+        const accessToken = String(body.accessToken || '').trim();
+        const wabaId = String(body.wabaId || '').trim();
+        if (wabaId && !isValidMetaNumericId(wabaId)) {
+          res.status(400).json({ error: 'WABA ID must be a numeric Meta ID.' });
+          return;
+        }
+
+        const verified = await validateMetaPhoneNumberCredentials({ phoneNumberId, accessToken });
+        const displayPhone =
+          verified.displayPhone ||
+          String(body.displayPhone || '').trim() ||
+          `Phone ID ${phoneNumberId.slice(-6)}`;
+
+        const staffName =
+          req.workspaceMember?.display_name || req.user.displayName || req.user.email || 'Owner';
+        await saveWorkspaceWhatsAppConnection({
+          workspaceId: req.workspace.id,
+          ownerUserId: req.user.uid,
+          record: {
+            phoneNumberId,
+            wabaId: wabaId || undefined,
+            displayPhone,
+            verifiedName: verified.verifiedName || undefined,
+            encryptedAccessToken: encryptWaAccessToken(accessToken),
+            tokenHint: maskTokenHint(accessToken),
+            connectionMode: 'manual',
+            connectedAt: new Date().toISOString(),
+            connectedByUid: req.user.uid,
+            connectedByName: staffName,
+          },
+        });
+        res.json({
+          ok: true,
+          source: 'workspace_manual',
+          phoneNumberId,
+          wabaId,
+          displayPhone,
+          verifiedName: verified.verifiedName,
+        });
+      } catch (err) {
+        const formatted = formatFriendlyError(err, 'Could not connect WhatsApp Business credentials.');
+        res.status(formatted.status).json({ error: formatted.message });
+      }
+    },
+  );
+
+  app.delete(
+    '/api/whatsapp/connection',
+    requireAuth,
+    requireWorkspaceAccess({ requireApproved: false }),
+    async (req: AuthedWorkspaceRequest, res) => {
+      try {
+        if (!req.workspace?.id) {
+          res.status(401).json({ error: 'Workspace session required.' });
+          return;
+        }
+        if (!canManageWorkspaceWhatsApp(req)) {
+          res.status(403).json({ error: 'Only workspace owners or admins can disconnect WhatsApp.' });
+          return;
+        }
+        await deleteWorkspaceWhatsAppConnection(req.workspace.id);
+        res.json({ ok: true });
+      } catch (err) {
+        const formatted = formatFriendlyError(err, 'Could not disconnect WhatsApp account.');
+        res.status(formatted.status).json({ error: formatted.message });
+      }
+    },
+  );
+
+  app.get(
+    '/api/whatsapp/media/:clipId',
+    requireAuth,
+    requireWorkspaceAccess({ requireApproved: false }),
+    (req: AuthedWorkspaceRequest, res) => {
+      const clipId = String(req.params.clipId || '').trim();
+      const clip = waVoiceClipStore.get(clipId);
+      if (!clip || clip.workspaceId !== req.workspace?.id) {
+        res.status(404).json({ error: 'Voice note audio expired or not found.' });
+        return;
+      }
+      res.setHeader('Content-Type', clip.mimeType || 'audio/ogg');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.send(clip.buffer);
     },
   );
 
@@ -9447,15 +10005,19 @@ async function startServer() {
           toPhone?: string;
           contactName?: string;
           message?: string;
+          body?: string;
+          targetLanguage?: string;
+          customerLanguage?: string;
         };
-        const wa = getWhatsAppCloudConfig();
+        const wa = await getWorkspaceWhatsAppConfig(req.workspace?.id);
         const cleanedTo = toE164Phone(body.toPhone || '');
         if (!isValidPhone(cleanedTo)) {
           res.status(400).json({ error: 'Enter a valid E.164 WhatsApp phone number (e.g. +2348012345678).' });
           return;
         }
-        const textBody = typeof body.message === 'string' ? body.message.trim().slice(0, 2000) : '';
-        if (!textBody) {
+        const rawInput = typeof body.message === 'string' && body.message.trim() ? body.message : body.body;
+        const originalText = typeof rawInput === 'string' ? rawInput.trim().slice(0, 1600) : '';
+        if (!originalText) {
           res.status(400).json({ error: 'Enter a WhatsApp message to send.' });
           return;
         }
@@ -9465,6 +10027,37 @@ async function startServer() {
               'WhatsApp Business Cloud API is not connected yet. Set WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID on the server to send live WhatsApp messages.',
           });
           return;
+        }
+
+        let effectiveTarget = String(body.targetLanguage || 'original').trim();
+        if (effectiveTarget.toLowerCase() === 'auto') {
+          effectiveTarget =
+            body.customerLanguage && body.customerLanguage.trim() ? body.customerLanguage.trim() : 'original';
+        }
+        let textToSend = originalText;
+        let storedBody = originalText;
+        let detectedLanguage = 'English';
+        let translatedTarget = '';
+        if (effectiveTarget && effectiveTarget.toLowerCase() !== 'original') {
+          const translated = await detectAndTranslateWhatsAppText({
+            text: originalText,
+            targetLanguage: effectiveTarget,
+          });
+          detectedLanguage = translated.detectedLanguage;
+          if (
+            translated.translatedText &&
+            translated.translatedText.toLowerCase() !== originalText.toLowerCase()
+          ) {
+            textToSend = translated.translatedText;
+            translatedTarget = effectiveTarget;
+            storedBody = encodeWhatsAppRichBody({
+              kind: 'translated_text',
+              originalText,
+              translatedText: textToSend,
+              detectedLanguage,
+              targetLanguage: effectiveTarget,
+            });
+          }
         }
 
         const waDigits = cleanedTo.replace(/\D/g, '');
@@ -9481,7 +10074,7 @@ async function startServer() {
               recipient_type: 'individual',
               to: waDigits,
               type: 'text',
-              text: { preview_url: false, body: textBody },
+              text: { preview_url: false, body: textToSend },
             }),
             signal: AbortSignal.timeout(8000),
           },
@@ -9507,7 +10100,7 @@ async function startServer() {
               contact_phone: cleanedTo,
               contact_name: (body.contactName || cleanedTo).trim().slice(0, 120),
               direction: 'outbound',
-              body: textBody,
+              body: storedBody,
               status: 'sent',
               provider: 'whatsapp',
               provider_message_id: providerMessageId,
@@ -9519,9 +10112,207 @@ async function startServer() {
             .single();
           savedId = row?.id ? String(row.id) : '';
         }
-        res.json({ ok: true, id: savedId, providerMessageId, status: 'sent' });
+        res.json({
+          ok: true,
+          id: savedId,
+          providerMessageId,
+          status: 'sent',
+          sentText: textToSend,
+          targetLanguage: translatedTarget || detectedLanguage,
+        });
       } catch (err) {
         const formatted = formatFriendlyError(err, 'Could not send WhatsApp message.');
+        res.status(formatted.status).json({ error: formatted.message });
+      }
+    },
+  );
+
+  app.post(
+    '/api/whatsapp/preview-voice-note',
+    requireAuth,
+    requireWorkspaceAccess({ requireApproved: false }),
+    async (req: AuthedWorkspaceRequest, res) => {
+      try {
+        const body = (req.body || {}) as {
+          text?: string;
+          audioBase64?: string;
+          mimeType?: string;
+          voiceSource?: 'cloned' | 'agent';
+          agentConfig?: unknown;
+          targetLanguage?: string;
+          customerLanguage?: string;
+          voiceProvider?: string;
+          voiceId?: string;
+          voiceName?: string;
+          stylePrompt?: string;
+          baseVoiceName?: string;
+        };
+        if (!req.workspace?.id || !req.user?.uid) {
+          res.status(401).json({ error: 'Workspace session required.' });
+          return;
+        }
+        const clip = await synthesizeWhatsAppVoiceNoteClip({
+          workspaceId: req.workspace.id,
+          ownerUserId: req.user.uid,
+          text: body.text,
+          audioBase64: body.audioBase64,
+          mimeType: body.mimeType,
+          voiceSource: body.voiceSource === 'agent' ? 'agent' : 'cloned',
+          agentConfig: body.agentConfig,
+          targetLanguage: body.targetLanguage,
+          customerLanguage: body.customerLanguage,
+          voiceProvider: body.voiceProvider,
+          voiceId: body.voiceId,
+          voiceName: body.voiceName,
+          stylePrompt: body.stylePrompt,
+          baseVoiceName: body.baseVoiceName,
+        });
+        res.json({
+          ok: true,
+          clipId: clip.clipId,
+          audioBase64: clip.buffer.toString('base64'),
+          mimeType: clip.mimeType,
+          durationSec: clip.durationSec,
+          voiceLabel: clip.voiceLabel,
+          voiceSource: clip.voiceSource,
+          originalText: clip.originalText,
+          translatedText: clip.translatedText,
+          detectedLanguage: clip.detectedLanguage,
+          targetLanguage: clip.targetLanguage,
+        });
+      } catch (err) {
+        const formatted = formatFriendlyError(err, 'Could not generate WhatsApp voice note preview.');
+        res.status(formatted.status).json({ error: formatted.message });
+      }
+    },
+  );
+
+  app.post(
+    '/api/whatsapp/send-voice-note',
+    requireAuth,
+    requireWorkspaceAccess({ requireApproved: true }),
+    async (req: AuthedWorkspaceRequest, res) => {
+      try {
+        const body = (req.body || {}) as {
+          toPhone?: string;
+          contactName?: string;
+          clipId?: string;
+          text?: string;
+          audioBase64?: string;
+          mimeType?: string;
+          voiceSource?: 'cloned' | 'agent';
+          agentConfig?: unknown;
+          targetLanguage?: string;
+          customerLanguage?: string;
+          voiceProvider?: string;
+          voiceId?: string;
+          voiceName?: string;
+          stylePrompt?: string;
+          baseVoiceName?: string;
+        };
+        const wa = await getWorkspaceWhatsAppConfig(req.workspace?.id);
+        const cleanedTo = toE164Phone(body.toPhone || '');
+        if (!isValidPhone(cleanedTo)) {
+          res.status(400).json({ error: 'Enter a valid E.164 WhatsApp phone number (e.g. +2348012345678).' });
+          return;
+        }
+        if (!wa.configured) {
+          res.status(422).json({
+            error:
+              'Connect your WhatsApp Business number first (via Connect WhatsApp), or use Preview Voice Note to test your voice right now.',
+          });
+          return;
+        }
+        if (!req.workspace?.id || !req.user?.uid) {
+          res.status(401).json({ error: 'Workspace session required.' });
+          return;
+        }
+
+        let clip: StoredWhatsAppClip | undefined;
+        if (typeof body.clipId === 'string' && body.clipId.trim()) {
+          const cached = waVoiceClipStore.get(body.clipId.trim());
+          if (cached && cached.workspaceId === req.workspace.id) {
+            clip = cached;
+          }
+        }
+        if (!clip) {
+          clip = await synthesizeWhatsAppVoiceNoteClip({
+            workspaceId: req.workspace.id,
+            ownerUserId: req.user.uid,
+            text: body.text,
+            audioBase64: body.audioBase64,
+            mimeType: body.mimeType,
+            voiceSource: body.voiceSource === 'agent' ? 'agent' : 'cloned',
+            agentConfig: body.agentConfig,
+            targetLanguage: body.targetLanguage,
+            customerLanguage: body.customerLanguage,
+            voiceProvider: body.voiceProvider,
+            voiceId: body.voiceId,
+            voiceName: body.voiceName,
+            stylePrompt: body.stylePrompt,
+            baseVoiceName: body.baseVoiceName,
+          });
+        }
+
+        const mediaId = await uploadWhatsAppOggMedia(wa, clip.buffer);
+        const waDigits = cleanedTo.replace(/\D/g, '');
+        const providerMessageId = await sendWhatsAppAudioMessage(wa, waDigits, mediaId);
+
+        const richBody = encodeWhatsAppRichBody({
+          kind: 'voice_note',
+          clipId: clip.clipId,
+          voiceLabel: clip.voiceLabel,
+          voiceSource: clip.voiceSource,
+          originalText: clip.originalText,
+          translatedText: clip.translatedText,
+          detectedLanguage: clip.detectedLanguage,
+          targetLanguage: clip.targetLanguage,
+          durationSec: clip.durationSec,
+        });
+
+        const staffName =
+          req.workspaceMember?.display_name || req.user?.displayName || req.user?.email || 'Member';
+        let savedId = '';
+        if (isSupabaseServerConfigured()) {
+          const { data: row } = await getSupabaseAdmin()
+            .from('sms_messages')
+            .insert({
+              workspace_id: req.workspace.id,
+              owner_user_id: req.user.uid,
+              from_phone: wa.displayPhone || wa.phoneNumberId,
+              to_phone: cleanedTo,
+              contact_phone: cleanedTo,
+              contact_name: (body.contactName || cleanedTo).trim().slice(0, 120),
+              direction: 'outbound',
+              body: richBody,
+              status: 'sent',
+              provider: 'whatsapp',
+              provider_message_id: providerMessageId,
+              cost_cents: 0,
+              handled_by_uid: req.user.uid,
+              handled_by_name: staffName,
+            })
+            .select('id')
+            .single();
+          savedId = row?.id ? String(row.id) : '';
+        }
+
+        res.json({
+          ok: true,
+          id: savedId,
+          providerMessageId,
+          clipId: clip.clipId,
+          audioBase64: clip.buffer.toString('base64'),
+          mimeType: clip.mimeType,
+          durationSec: clip.durationSec,
+          voiceLabel: clip.voiceLabel,
+          originalText: clip.originalText,
+          translatedText: clip.translatedText,
+          targetLanguage: clip.targetLanguage,
+          status: 'sent',
+        });
+      } catch (err) {
+        const formatted = formatFriendlyError(err, 'Could not send WhatsApp voice note.');
         res.status(formatted.status).json({ error: formatted.message });
       }
     },
@@ -9537,13 +10328,15 @@ async function startServer() {
           agentConfig?: unknown;
           customerMessage?: string;
           history?: Array<{ from?: string; text?: string }>;
+          targetLanguage?: string;
         };
         const agent = sanitizeAgentRuntimeConfig(body.agentConfig);
         if (!agent) {
           res.status(400).json({ error: 'Select an AI agent first.' });
           return;
         }
-        const customerMessage = typeof body.customerMessage === 'string' ? body.customerMessage.trim().slice(0, 600) : '';
+        const customerMessage =
+          typeof body.customerMessage === 'string' ? body.customerMessage.trim().slice(0, 600) : '';
         if (!customerMessage) {
           res.status(400).json({ error: 'Select a customer message or enter a prompt to draft a reply.' });
           return;
@@ -9562,7 +10355,21 @@ async function startServer() {
           callerText: customerMessage,
           history,
         });
-        res.json({ ok: true, draft: reply });
+        let finalDraft = reply;
+        const targetLang = typeof body.targetLanguage === 'string' ? body.targetLanguage.trim() : '';
+        if (
+          reply &&
+          targetLang &&
+          targetLang.toLowerCase() !== 'original' &&
+          targetLang.toLowerCase() !== 'auto'
+        ) {
+          const translated = await detectAndTranslateWhatsAppText({
+            text: reply,
+            targetLanguage: targetLang,
+          });
+          finalDraft = translated.translatedText || reply;
+        }
+        res.json({ ok: true, draft: finalDraft });
       } catch (err) {
         const formatted = formatFriendlyError(err, 'Could not draft WhatsApp AI reply.');
         res.status(formatted.status).json({ error: formatted.message });
@@ -9570,9 +10377,130 @@ async function startServer() {
     },
   );
 
-  // Meta WhatsApp Business Webhook verification & inbound message ingestion
+  app.get(
+    '/api/whatsapp/calls/pending',
+    requireAuth,
+    requireWorkspaceAccess({ requireApproved: false }),
+    (req: AuthedWorkspaceRequest, res) => {
+      pruneWhatsAppStores();
+      const calls = Array.from(waIncomingCallStore.values())
+        .filter((c) => c.workspaceId === req.workspace?.id && c.status === 'ringing')
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .map((c) => ({
+          callId: c.callId,
+          fromPhone: c.fromPhone,
+          contactName: c.contactName,
+          status: c.status,
+          hasSdpOffer: Boolean(c.sdpOffer),
+          receivedAt: c.receivedAt,
+        }));
+      res.json({ ok: true, calls });
+    },
+  );
+
+  app.post(
+    '/api/whatsapp/calls/:callId/accept',
+    requireAuth,
+    requireWorkspaceAccess({ requireApproved: false }),
+    async (req: AuthedWorkspaceRequest, res) => {
+      try {
+        const callId = String(req.params.callId || '').trim();
+        const stored = waIncomingCallStore.get(callId);
+        if (!stored || stored.workspaceId !== req.workspace?.id) {
+          res.status(404).json({ error: 'Incoming WhatsApp call not found or already ended.' });
+          return;
+        }
+        const body = (req.body || {}) as { sdpAnswer?: string };
+        const wa = await getWorkspaceWhatsAppConfig(req.workspace?.id);
+        let metaAccepted = false;
+        if (wa.configured && typeof body.sdpAnswer === 'string' && body.sdpAnswer.trim()) {
+          const resp = await fetch(
+            `https://graph.facebook.com/v21.0/${encodeURIComponent(wa.phoneNumberId)}/calls`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${wa.accessToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                messaging_product: 'whatsapp',
+                call_id: callId,
+                action: 'accept',
+                session: {
+                  sdp_type: 'answer',
+                  sdp: body.sdpAnswer.trim(),
+                },
+              }),
+              signal: AbortSignal.timeout(8000),
+            },
+          );
+          metaAccepted = resp.ok;
+        }
+        stored.status = 'accepted';
+        stored.updatedAt = Date.now();
+        res.json({
+          ok: true,
+          metaAccepted,
+          call: {
+            callId: stored.callId,
+            fromPhone: stored.fromPhone,
+            contactName: stored.contactName,
+            status: stored.status,
+            hasSdpOffer: Boolean(stored.sdpOffer),
+            receivedAt: stored.receivedAt,
+          },
+        });
+      } catch (err) {
+        const formatted = formatFriendlyError(err, 'Could not accept WhatsApp call.');
+        res.status(formatted.status).json({ error: formatted.message });
+      }
+    },
+  );
+
+  app.post(
+    '/api/whatsapp/calls/:callId/reject',
+    requireAuth,
+    requireWorkspaceAccess({ requireApproved: false }),
+    async (req: AuthedWorkspaceRequest, res) => {
+      try {
+        const callId = String(req.params.callId || '').trim();
+        const stored = waIncomingCallStore.get(callId);
+        if (!stored || stored.workspaceId !== req.workspace?.id) {
+          res.status(404).json({ error: 'Incoming WhatsApp call not found.' });
+          return;
+        }
+        const wa = await getWorkspaceWhatsAppConfig(req.workspace?.id);
+        if (wa.configured) {
+          await fetch(
+            `https://graph.facebook.com/v21.0/${encodeURIComponent(wa.phoneNumberId)}/calls`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${wa.accessToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                messaging_product: 'whatsapp',
+                call_id: callId,
+                action: 'reject',
+              }),
+              signal: AbortSignal.timeout(8000),
+            },
+          ).catch(() => {});
+        }
+        stored.status = 'rejected';
+        stored.updatedAt = Date.now();
+        res.json({ ok: true, callId, status: 'rejected' });
+      } catch (err) {
+        const formatted = formatFriendlyError(err, 'Could not reject WhatsApp call.');
+        res.status(formatted.status).json({ error: formatted.message });
+      }
+    },
+  );
+
+  // Meta WhatsApp Business Webhook verification & multi-workspace phone_number_id routing
   app.get('/api/webhooks/whatsapp', (req, res) => {
-    const wa = getWhatsAppCloudConfig();
+    const wa = getPlatformDefaultWhatsAppConfig();
     const mode = String(req.query['hub.mode'] || '');
     const token = String(req.query['hub.verify_token'] || '');
     const challenge = String(req.query['hub.challenge'] || '');
@@ -9585,15 +10513,15 @@ async function startServer() {
 
   app.post('/api/webhooks/whatsapp', async (req, res) => {
     try {
-      const wa = getWhatsAppCloudConfig();
-      if (wa.appSecret) {
+      const platformWa = getPlatformDefaultWhatsAppConfig();
+      if (platformWa.appSecret) {
         const sigHeader = String(req.headers['x-hub-signature-256'] || '');
         const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
         if (!rawBody || !sigHeader.startsWith('sha256=')) {
           res.status(401).send('Invalid signature');
           return;
         }
-        const expected = `sha256=${crypto.createHmac('sha256', wa.appSecret).update(rawBody).digest('hex')}`;
+        const expected = `sha256=${crypto.createHmac('sha256', platformWa.appSecret).update(rawBody).digest('hex')}`;
         if (!safeCompareSecret(sigHeader, expected)) {
           res.status(401).send('Invalid signature');
           return;
@@ -9603,96 +10531,324 @@ async function startServer() {
       const payload = req.body as {
         entry?: Array<{
           changes?: Array<{
+            field?: string;
             value?: {
+              metadata?: { display_phone_number?: string; phone_number_id?: string };
               contacts?: Array<{ profile?: { name?: string }; wa_id?: string }>;
-              messages?: Array<{ id?: string; from?: string; type?: string; text?: { body?: string } }>;
+              messages?: Array<{
+                id?: string;
+                from?: string;
+                type?: string;
+                text?: { body?: string };
+                audio?: { id?: string; mime_type?: string; voice?: boolean };
+              }>;
+              calls?: Array<{
+                id?: string;
+                from?: string;
+                event?: string;
+                status?: string;
+                session?: { sdp_type?: string; sdp?: string };
+              }>;
             };
           }>;
         }>;
       };
-      const value = payload?.entry?.[0]?.changes?.[0]?.value;
-      const incoming = value?.messages?.[0];
-      const msgText = incoming?.text?.body?.trim() || '';
-      const fromWa = incoming?.from ? `+${incoming.from.replace(/\D/g, '')}` : '';
-      const contactName = value?.contacts?.[0]?.profile?.name || fromWa;
+      const change = payload?.entry?.[0]?.changes?.[0];
+      const value = change?.value;
 
-      if (incoming && fromWa && msgText && isSupabaseServerConfigured()) {
-        const db = getSupabaseServiceClient() || getSupabaseAdmin();
-        // Route inbound WhatsApp to the first active workspace/user with WhatsApp settings
-        const { data: settingsRows } = await db
-          .from('user_agent_settings')
-          .select('workspace_id, user_id, agents, safety')
-          .order('updated_at', { ascending: false })
-          .limit(5);
-        const ownerRow =
-          settingsRows?.find((r) => Boolean((r.safety as Record<string, unknown> | null)?.whatsappAutoReplyEnabled)) ||
-          settingsRows?.[0];
-        if (ownerRow?.workspace_id && ownerRow?.user_id) {
-          await db.from('sms_messages').insert({
-            workspace_id: ownerRow.workspace_id,
-            owner_user_id: ownerRow.user_id,
-            from_phone: fromWa,
-            to_phone: wa.displayPhone || wa.phoneNumberId || 'whatsapp',
-            contact_phone: fromWa,
-            contact_name: contactName.slice(0, 120),
-            direction: 'inbound',
-            body: msgText.slice(0, 1600),
-            status: 'received',
-            provider: 'whatsapp',
-            provider_message_id: incoming.id || `wa-in-${Date.now()}`,
-            cost_cents: 0,
+      if (!value || !isSupabaseServerConfigured()) {
+        res.status(200).json({ ok: true });
+        return;
+      }
+
+      const incomingPhoneNumberId = String(value.metadata?.phone_number_id || '').trim();
+      const route = await resolveWebhookWorkspaceRoute(incomingPhoneNumberId);
+      if (!route) {
+        res.status(200).json({ ok: true });
+        return;
+      }
+
+      const db = getSupabaseServiceClient() || getSupabaseAdmin();
+      const wa = route.waConfig;
+      const ownerRow = {
+        workspace_id: route.workspaceId,
+        user_id: route.ownerUserId,
+        agents: route.agents,
+      };
+      const safetyObj = route.safety;
+
+      // 1) Handle Inbound WhatsApp Voice Call webhook events (Meta `calls` field)
+      const incomingCall = value.calls?.[0];
+      if (incomingCall?.id) {
+        pruneWhatsAppStores();
+        const callId = String(incomingCall.id);
+        const fromDigits = String(incomingCall.from || '').replace(/\D/g, '');
+        const fromPhone = fromDigits ? `+${fromDigits}` : 'WhatsApp Caller';
+        const callerName = value.contacts?.[0]?.profile?.name || fromPhone;
+        const eventType = String(incomingCall.event || incomingCall.status || '').toLowerCase();
+        if (eventType === 'terminate' || eventType === 'ended' || eventType === 'rejected') {
+          const existing = waIncomingCallStore.get(callId);
+          if (existing) {
+            existing.status = 'ended';
+            existing.updatedAt = Date.now();
+          }
+        } else if (safetyObj.whatsappInboundCallsEnabled === true) {
+          waIncomingCallStore.set(callId, {
+            callId,
+            workspaceId: ownerRow.workspace_id,
+            ownerUserId: ownerRow.user_id,
+            fromPhone,
+            contactName: callerName.slice(0, 120),
+            status: 'ringing',
+            sdpOffer: incomingCall.session?.sdp,
+            receivedAt: new Date().toISOString(),
+            updatedAt: Date.now(),
           });
+        }
+        res.status(200).json({ ok: true });
+        return;
+      }
 
-          const safetyObj = (ownerRow.safety || {}) as Record<string, unknown>;
-          if (safetyObj.whatsappAutoReplyEnabled === true && wa.configured && Array.isArray(ownerRow.agents)) {
-            const assignedId = String(safetyObj.whatsappAssignedAgentId || '');
-            const pickedRaw =
-              (ownerRow.agents as Record<string, unknown>[]).find((a) => a?.id === assignedId) ||
-              (ownerRow.agents as Record<string, unknown>[]).find((a) => Boolean(a?.active)) ||
-              (ownerRow.agents as Record<string, unknown>[])[0];
-            const runtimeAgent = sanitizeAgentRuntimeConfig(pickedRaw);
-            if (runtimeAgent) {
-              const aiReply = await generateVoiceAgentReply({
-                agent: runtimeAgent,
-                callerText: msgText,
-              });
-              if (aiReply) {
-                const replyResp = await fetch(
-                  `https://graph.facebook.com/v21.0/${encodeURIComponent(wa.phoneNumberId)}/messages`,
-                  {
-                    method: 'POST',
-                    headers: {
-                      Authorization: `Bearer ${wa.accessToken}`,
-                      'Content-Type': 'application/json',
-                    },
-                    body: JSON.stringify({
-                      messaging_product: 'whatsapp',
-                      recipient_type: 'individual',
-                      to: fromWa.replace(/\D/g, ''),
-                      type: 'text',
-                      text: { preview_url: false, body: aiReply },
-                    }),
-                    signal: AbortSignal.timeout(8000),
-                  },
-                );
-                if (replyResp.ok) {
-                  await db.from('sms_messages').insert({
-                    workspace_id: ownerRow.workspace_id,
-                    owner_user_id: ownerRow.user_id,
-                    from_phone: wa.displayPhone || wa.phoneNumberId,
-                    to_phone: fromWa,
-                    contact_phone: fromWa,
-                    contact_name: contactName.slice(0, 120),
-                    direction: 'outbound',
-                    body: aiReply,
-                    status: 'sent',
-                    provider: 'whatsapp',
-                    provider_message_id: `wa-ai-${Date.now()}`,
-                    cost_cents: 0,
-                    handled_by_name: runtimeAgent.name,
-                  });
-                }
+      // 2) Handle Inbound WhatsApp Text & Voice Notes (`messages` field)
+      const incoming = value.messages?.[0];
+      const fromWa = incoming?.from ? `+${incoming.from.replace(/\D/g, '')}` : '';
+      const contactName = value.contacts?.[0]?.profile?.name || fromWa;
+
+      if (!incoming || !fromWa) {
+        res.status(200).json({ ok: true });
+        return;
+      }
+
+      let customerTextForAi = '';
+      let detectedCustomerLang = 'English';
+      let storedInboundBody = '';
+      let inboundWasVoiceNote = false;
+
+      if (incoming.type === 'audio' && incoming.audio?.id) {
+        inboundWasVoiceNote = true;
+        const downloaded = await downloadWhatsAppInboundMedia(wa, incoming.audio.id);
+        let transcript = '';
+        let clipId = '';
+        let durationSec = 5;
+        if (downloaded) {
+          const safeMime = downloaded.mimeType.split(';')[0].trim() || 'audio/ogg';
+          transcript = (
+            await transcribeAudioWithFallback(safeMime, downloaded.buffer.toString('base64')).catch(() => '')
+          ).trim();
+          durationSec = Math.max(1, Math.min(180, Math.round(downloaded.buffer.length / 4000)));
+          pruneWhatsAppStores();
+          clipId = `wavn-in-${crypto.randomBytes(6).toString('hex')}`;
+          const analysis = transcript
+            ? await detectAndTranslateWhatsAppText({ text: transcript, targetLanguage: 'English' })
+            : { detectedLanguage: 'Unknown', translatedText: '', englishText: '' };
+          detectedCustomerLang = analysis.detectedLanguage || 'English';
+          customerTextForAi = analysis.englishText || transcript;
+          waVoiceClipStore.set(clipId, {
+            clipId,
+            workspaceId: ownerRow.workspace_id,
+            ownerUserId: ownerRow.user_id,
+            buffer: downloaded.buffer,
+            mimeType: safeMime,
+            durationSec,
+            voiceLabel: contactName.slice(0, 60),
+            voiceSource: 'customer',
+            originalText: transcript || '(Voice note audio received)',
+            translatedText:
+              analysis.englishText && analysis.englishText.toLowerCase() !== transcript.toLowerCase()
+                ? analysis.englishText
+                : transcript || '(Voice note audio received)',
+            detectedLanguage: detectedCustomerLang,
+            targetLanguage: 'English',
+            createdAt: Date.now(),
+          });
+          storedInboundBody = encodeWhatsAppRichBody({
+            kind: 'voice_note',
+            clipId,
+            voiceLabel: contactName.slice(0, 60),
+            voiceSource: 'customer',
+            originalText: transcript || '(Voice note audio received)',
+            translatedText:
+              analysis.englishText && analysis.englishText.toLowerCase() !== transcript.toLowerCase()
+                ? analysis.englishText
+                : undefined,
+            detectedLanguage: detectedCustomerLang,
+            durationSec,
+          });
+        } else {
+          storedInboundBody = encodeWhatsAppRichBody({
+            kind: 'voice_note',
+            voiceLabel: contactName.slice(0, 60),
+            voiceSource: 'customer',
+            originalText: '(Voice note received — configure WhatsApp access token to transcribe)',
+            durationSec: 3,
+          });
+        }
+      } else if (incoming.text?.body?.trim()) {
+        const msgText = incoming.text.body.trim().slice(0, 1600);
+        const analysis =
+          safetyObj.whatsappAutoTranslateEnabled !== false
+            ? await detectAndTranslateWhatsAppText({ text: msgText, targetLanguage: 'English' })
+            : { detectedLanguage: 'English', translatedText: msgText, englishText: msgText };
+        detectedCustomerLang = analysis.detectedLanguage || 'English';
+        customerTextForAi = msgText;
+        if (
+          detectedCustomerLang.toLowerCase() !== 'english' &&
+          analysis.englishText &&
+          analysis.englishText.toLowerCase() !== msgText.toLowerCase()
+        ) {
+          storedInboundBody = encodeWhatsAppRichBody({
+            kind: 'translated_text',
+            originalText: msgText,
+            translatedText: analysis.englishText,
+            detectedLanguage: detectedCustomerLang,
+            targetLanguage: 'English',
+          });
+        } else {
+          storedInboundBody = msgText;
+        }
+      } else {
+        res.status(200).json({ ok: true });
+        return;
+      }
+
+      await db.from('sms_messages').insert({
+        workspace_id: ownerRow.workspace_id,
+        owner_user_id: ownerRow.user_id,
+        from_phone: fromWa,
+        to_phone: wa.displayPhone || wa.phoneNumberId || 'whatsapp',
+        contact_phone: fromWa,
+        contact_name: contactName.slice(0, 120),
+        direction: 'inbound',
+        body: storedInboundBody,
+        status: 'received',
+        provider: 'whatsapp',
+        provider_message_id: incoming.id || `wa-in-${Date.now()}`,
+        cost_cents: 0,
+      });
+
+      // 3) Optional AI Auto-Reply (Text or Multilingual Cloned/AI Voice Note)
+      if (
+        customerTextForAi &&
+        safetyObj.whatsappAutoReplyEnabled === true &&
+        wa.configured &&
+        Array.isArray(ownerRow.agents)
+      ) {
+        const assignedId = String(safetyObj.whatsappAssignedAgentId || '');
+        const pickedRaw =
+          (ownerRow.agents as Record<string, unknown>[]).find((a) => a?.id === assignedId) ||
+          (ownerRow.agents as Record<string, unknown>[]).find((a) => Boolean(a?.active)) ||
+          (ownerRow.agents as Record<string, unknown>[])[0];
+        const runtimeAgent = sanitizeAgentRuntimeConfig(pickedRaw);
+        if (runtimeAgent) {
+          const aiReply = await generateVoiceAgentReply({
+            agent: runtimeAgent,
+            callerText: customerTextForAi,
+          });
+          if (aiReply) {
+            const shouldReplyAsVoiceNote =
+              safetyObj.whatsappVoiceNoteAutoReply === true || inboundWasVoiceNote;
+            if (shouldReplyAsVoiceNote) {
+              try {
+                const clip = await synthesizeWhatsAppVoiceNoteClip({
+                  workspaceId: ownerRow.workspace_id,
+                  ownerUserId: ownerRow.user_id,
+                  text: aiReply,
+                  voiceSource: 'agent',
+                  agentConfig: pickedRaw,
+                  targetLanguage:
+                    detectedCustomerLang && detectedCustomerLang !== 'Unknown'
+                      ? detectedCustomerLang
+                      : 'original',
+                });
+                const mediaId = await uploadWhatsAppOggMedia(wa, clip.buffer);
+                const providerMsgId = await sendWhatsAppAudioMessage(wa, fromWa.replace(/\D/g, ''), mediaId);
+                await db.from('sms_messages').insert({
+                  workspace_id: ownerRow.workspace_id,
+                  owner_user_id: ownerRow.user_id,
+                  from_phone: wa.displayPhone || wa.phoneNumberId,
+                  to_phone: fromWa,
+                  contact_phone: fromWa,
+                  contact_name: contactName.slice(0, 120),
+                  direction: 'outbound',
+                  body: encodeWhatsAppRichBody({
+                    kind: 'voice_note',
+                    clipId: clip.clipId,
+                    voiceLabel: clip.voiceLabel,
+                    voiceSource: 'agent',
+                    originalText: clip.originalText,
+                    translatedText: clip.translatedText,
+                    detectedLanguage: clip.detectedLanguage,
+                    targetLanguage: clip.targetLanguage,
+                    durationSec: clip.durationSec,
+                  }),
+                  status: 'sent',
+                  provider: 'whatsapp',
+                  provider_message_id: providerMsgId,
+                  cost_cents: 0,
+                  handled_by_name: runtimeAgent.name,
+                });
+                res.status(200).json({ ok: true });
+                return;
+              } catch {
+                // Fall back to text reply if voice synthesis fails
               }
+            }
+
+            let replyTextToSend = aiReply;
+            if (
+              detectedCustomerLang &&
+              detectedCustomerLang.toLowerCase() !== 'english' &&
+              detectedCustomerLang !== 'Unknown'
+            ) {
+              const tr = await detectAndTranslateWhatsAppText({
+                text: aiReply,
+                targetLanguage: detectedCustomerLang,
+              });
+              replyTextToSend = tr.translatedText || aiReply;
+            }
+            const replyResp = await fetch(
+              `https://graph.facebook.com/v21.0/${encodeURIComponent(wa.phoneNumberId)}/messages`,
+              {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${wa.accessToken}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                  messaging_product: 'whatsapp',
+                  recipient_type: 'individual',
+                  to: fromWa.replace(/\D/g, ''),
+                  type: 'text',
+                  text: { preview_url: false, body: replyTextToSend },
+                }),
+                signal: AbortSignal.timeout(8000),
+              },
+            );
+            if (replyResp.ok) {
+              await db.from('sms_messages').insert({
+                workspace_id: ownerRow.workspace_id,
+                owner_user_id: ownerRow.user_id,
+                from_phone: wa.displayPhone || wa.phoneNumberId,
+                to_phone: fromWa,
+                contact_phone: fromWa,
+                contact_name: contactName.slice(0, 120),
+                direction: 'outbound',
+                body:
+                  replyTextToSend !== aiReply
+                    ? encodeWhatsAppRichBody({
+                        kind: 'translated_text',
+                        originalText: aiReply,
+                        translatedText: replyTextToSend,
+                        detectedLanguage: 'English',
+                        targetLanguage: detectedCustomerLang,
+                      })
+                    : replyTextToSend,
+                status: 'sent',
+                provider: 'whatsapp',
+                provider_message_id: `wa-ai-${Date.now()}`,
+                cost_cents: 0,
+                handled_by_name: runtimeAgent.name,
+              });
             }
           }
         }

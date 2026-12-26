@@ -227,7 +227,11 @@ export default function App() {
   const [quickTopupSubmitting, setQuickTopupSubmitting] = useState(false);
   const [quickTopupMessage, setQuickTopupMessage] = useState('');
 
-  const [prefillCall, setPrefillCall] = useState({ phone: '', name: '' });
+  const [prefillCall, setPrefillCall] = useState<{ phone: string; name: string; context?: string }>({
+    phone: '',
+    name: '',
+    context: '',
+  });
   const [prefillAgentId, setPrefillAgentId] = useState('');
   const [prefillSms, setPrefillSms] = useState({ phone: '', name: '' });
   const [seedingSamples, setSeedingSamples] = useState(false);
@@ -3305,7 +3309,8 @@ export default function App() {
               scripts={scripts}
               prefillPhone={prefillCall.phone}
               prefillName={prefillCall.name}
-              onClearPrefill={() => setPrefillCall({ phone: '', name: '' })}
+              prefillContext={prefillCall.context || ''}
+              onClearPrefill={() => setPrefillCall({ phone: '', name: '', context: '' })}
               lastCallStatus={lastCallStatus}
               acceptedIncomingCall={acceptedIncomingCall}
               onClearAcceptedIncoming={() => setAcceptedIncomingCall(null)}
@@ -3363,12 +3368,13 @@ export default function App() {
               contacts={contacts}
               messages={smsMessages}
               agents={agents}
+              clonedVoices={clonedVoices}
               safety={agentSafety}
               onSaveSafety={handleSaveSafetyConfig}
               getToken={getToken}
               onRefreshWorkspace={fetchWorkspaceData}
-              onJumpToCall={(phone, name) => {
-                setPrefillCall({ phone, name });
+              onJumpToCall={(phone, name, context) => {
+                setPrefillCall({ phone, name, context: context || '' });
                 navigateTo('dialer');
               }}
             />

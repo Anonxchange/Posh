@@ -97,6 +97,7 @@ interface DialerPanelProps {
   scripts: VoiceScript[];
   prefillPhone: string;
   prefillName: string;
+  prefillContext?: string;
   onClearPrefill: () => void;
   lastCallStatus?: (CallStatusEvent & { seq: number }) | null;
   acceptedIncomingCall?: {
@@ -230,6 +231,7 @@ export function DialerPanel({
   scripts,
   prefillPhone,
   prefillName,
+  prefillContext,
   onClearPrefill,
   lastCallStatus,
   acceptedIncomingCall,
@@ -256,7 +258,8 @@ export function DialerPanel({
     initialAgentId ? 'voice-agent' : 'cloned',
   );
   const [selectedAgentId, setSelectedAgentId] = useState<string>(() => initialAgentId || agents[0]?.id || '');
-  const [agentCallGoal, setAgentCallGoal] = useState<string>('');
+  const [agentCallGoal, setAgentCallGoal] = useState<string>(prefillContext || '');
+  const [loadedWhatsAppContext, setLoadedWhatsAppContext] = useState<string>(prefillContext || '');
   const [agentLiveTurns, setAgentLiveTurns] = useState<Array<{ speaker: 'caller' | 'agent'; text: string }>>([]);
   const [agentThinking, setAgentThinking] = useState(false);
   const [agentTakenOver, setAgentTakenOver] = useState(false);
@@ -1916,9 +1919,13 @@ export function DialerPanel({
     if (prefillPhone) {
       setToPhone(prefillPhone);
       setContactName(prefillName || '');
+      if (prefillContext) {
+        setAgentCallGoal(prefillContext);
+        setLoadedWhatsAppContext(prefillContext);
+      }
       onClearPrefill();
     }
-  }, [prefillPhone, prefillName, onClearPrefill]);
+  }, [prefillPhone, prefillName, prefillContext, onClearPrefill]);
 
   useEffect(() => {
     if (acceptedIncomingCall) {
@@ -6039,6 +6046,27 @@ export function DialerPanel({
                 {agentEscalationNotice}
               </p>
             )}
+          </div>
+        )}
+
+        {loadedWhatsAppContext && (
+          <div className="mb-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-emerald-300">
+                WhatsApp Chat Memory Loaded
+              </div>
+              <p className="text-xs text-[var(--rt-text-2)] mt-1 leading-relaxed break-words">
+                {loadedWhatsAppContext}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setLoadedWhatsAppContext('')}
+              className="text-xs text-[var(--rt-text-3)] hover:text-[var(--rt-text-1)] shrink-0 px-1.5 py-0.5"
+              title="Dismiss memory banner"
+            >
+              ×
+            </button>
           </div>
         )}
 

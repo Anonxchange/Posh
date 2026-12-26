@@ -485,6 +485,12 @@ function sanitizeAgentSafety(raw: unknown): Record<string, unknown> {
     whatsappAutoReplyEnabled:
       typeof rec.whatsappAutoReplyEnabled === 'boolean' ? rec.whatsappAutoReplyEnabled : false,
     whatsappAssignedAgentId: clampString(rec.whatsappAssignedAgentId, 80),
+    whatsappVoiceNoteAutoReply:
+      typeof rec.whatsappVoiceNoteAutoReply === 'boolean' ? rec.whatsappVoiceNoteAutoReply : false,
+    whatsappAutoTranslateEnabled:
+      typeof rec.whatsappAutoTranslateEnabled === 'boolean' ? rec.whatsappAutoTranslateEnabled : true,
+    whatsappInboundCallsEnabled:
+      typeof rec.whatsappInboundCallsEnabled === 'boolean' ? rec.whatsappInboundCallsEnabled : false,
   };
 }
 
@@ -567,10 +573,16 @@ function mapUserAgentSettingsRow(row: Record<string, unknown> | null) {
     };
   }
   const agents = Array.isArray(row.agents) ? row.agents : [];
-  const safetyObj =
+  const rawSafetyObj =
     row.agent_safety && typeof row.agent_safety === 'object' && Object.keys(row.agent_safety as object).length > 0
       ? (row.agent_safety as Record<string, unknown>)
       : null;
+  let safetyObj: Record<string, unknown> | null = null;
+  if (rawSafetyObj) {
+    const { _whatsappConnection: _ignoredWaConn, ...publicSafety } = rawSafetyObj;
+    void _ignoredWaConn;
+    safetyObj = Object.keys(publicSafety).length > 0 ? publicSafety : null;
+  }
   const campaigns = Array.isArray(row.campaigns) ? row.campaigns : [];
   const verificationObj =
     row.business_verification &&
@@ -2684,6 +2696,19 @@ export function registerSupabaseDataRoutes(
         }
 
         const prev = (existing as Record<string, unknown> | null) || null;
+        const prevSafetyObj =
+          prev?.agent_safety && typeof prev.agent_safety === 'object'
+            ? (prev.agent_safety as Record<string, unknown>)
+            : {};
+        const nextSafetyObj =
+          body.agentSafety !== undefined
+            ? {
+                ...sanitizeAgentSafety(body.agentSafety),
+                ...(prevSafetyObj._whatsappConnection
+                  ? { _whatsappConnection: prevSafetyObj._whatsappConnection }
+                  : {}),
+              }
+            : prevSafetyObj;
         const upsertPayload = {
           workspace_id: wsId,
           user_id: userId,
@@ -2693,12 +2718,7 @@ export function registerSupabaseDataRoutes(
               : Array.isArray(prev?.agents)
                 ? prev.agents
                 : [],
-          agent_safety:
-            body.agentSafety !== undefined
-              ? sanitizeAgentSafety(body.agentSafety)
-              : prev?.agent_safety && typeof prev.agent_safety === 'object'
-                ? prev.agent_safety
-                : {},
+          agent_safety: nextSafetyObj,
           campaigns:
             body.campaigns !== undefined
               ? sanitizeCampaigns(body.campaigns)
